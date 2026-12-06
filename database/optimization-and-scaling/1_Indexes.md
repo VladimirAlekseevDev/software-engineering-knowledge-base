@@ -72,6 +72,50 @@ For example, `WHERE key BETWEEN 20 AND 35` starts at `20` in leaf 4, continues t
 
 An index-only plan can still perform heap reads for visibility. Recent table changes can clear all-visible bits, which is why a covering index tends to save more heap work on relatively stable data. [Index-only scans](https://www.postgresql.org/docs/18/indexes-index-only-scans.html) · [Bitmap scans](https://www.postgresql.org/docs/18/indexes-bitmap-scans.html)
 
+## Clustered and Nonclustered B-trees
+
+These terms describe how the tree relates to table storage. Uniqueness is a separate property.
+
+| Layout | What the leaf stores | Effect on reads |
+| --- | --- | --- |
+| Clustered B-tree, as in SQL Server rowstore | The table rows themselves, organized by the clustered key. | A lookup by this key reaches the row at the leaf. A range can read neighboring rows in key order. A table can have one clustered layout. |
+| Nonclustered B-tree | Index keys, optional payload, and a row locator. | A lookup can cover the query from the leaf or follow the locator to get the remaining fields. A table can have several independent indexes. |
+
+The row locator depends on the engine and table layout. SQL Server uses a physical row identifier for a heap and the clustered key for a clustered table. A wide clustered key can therefore increase the size of nonclustered indexes. PostgreSQL's B-trees are secondary indexes over a heap and use heap TIDs, including when the B-tree enforces a primary key. [SQL Server rowstore indexes](https://learn.microsoft.com/en-us/sql/relational-databases/indexes/clustered-and-nonclustered-indexes-described) · [PostgreSQL index storage](https://www.postgresql.org/docs/18/indexes-index-only-scans.html)
+
+### PostgreSQL CLUSTER
+
+`CLUSTER table_name USING index_name` rewrites the heap in an existing index's order. This can improve locality for range scans because nearby keys are more likely to refer to the same heap pages. The B-tree stays separate from the heap. Subsequent writes can erode the ordering. PostgreSQL remembers the chosen index for later reclustering, and the operation takes an `ACCESS EXCLUSIVE` lock, blocking reads and writes on that table while it runs. Use `ORDER BY` when the query requires ordered results. [PostgreSQL CLUSTER](https://www.postgresql.org/docs/18/sql-cluster.html)
+
+## Which Indexes PostgreSQL Creates Automatically
+
+For an ordinary table, PostgreSQL creates an index when a constraint requires one. A column's name and auto-generated values do not determine indexing.
+
+| Declaration | Index created or obtained |
+| --- | --- |
+| `id bigint` or `id bigint NOT NULL` | None. An ordinary table without index-backed constraints starts with no user indexes. |
+| `id bigserial` or `id bigint GENERATED ALWAYS AS IDENTITY` | None from the declaration alone. The sequence generates values. |
+| `id bigint PRIMARY KEY` | PostgreSQL creates a unique B-tree on `id` and enforces `NOT NULL`. |
+| `UNIQUE (email)` or `UNIQUE (tenant_id, email)` | PostgreSQL creates a unique B-tree over the declared key columns. |
+| `FOREIGN KEY (customer_id) REFERENCES customers(id)` | No automatic index on `customer_id`. The referenced columns already need a qualifying unique index or key constraint. |
+| `CHECK (...)` or `NOT NULL` | None from the constraint alone. |
+
+Exclusion constraints also create a supporting index using their specified access method. To verify what exists, list the table's indexes via `pg_indexes` or `\d` in `psql`. A primary key or unique constraint already supplies its backing index. Creating the same index again adds maintenance work. [PostgreSQL constraints](https://www.postgresql.org/docs/18/ddl-constraints.html) · [Identity columns](https://www.postgresql.org/docs/18/ddl-identity-columns.html)
+
+```sql
+CREATE TABLE index_demo (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    email text UNIQUE,
+    customer_id bigint
+);
+
+-- Two indexes, one for the primary key and one for email.
+SELECT indexname, indexdef
+FROM pg_indexes
+WHERE schemaname = current_schema() AND tablename = 'index_demo'
+ORDER BY indexname;
+```
+
 ## Choosing a Single-Column Index
 
 B-trees support equality and ordered comparisons, such as `=`, `<`, `>=`, `BETWEEN`, `IN` and `IS NULL`. They can also support some prefix searches such as `LIKE 'foo%'` with the appropriate collation or operator class. A leading wildcard gives the tree no ordered prefix to seek to. A query on `lower(email)` can use a B-tree on that expression. [B-tree operators](https://www.postgresql.org/docs/18/indexes-types.html#INDEXES-TYPES-BTREE) · [Expression indexes](https://www.postgresql.org/docs/18/indexes-expressional.html)
@@ -257,3 +301,11 @@ FROM bt_page_items('tasks_tenant_status_latest_idx', 1);
 **Q: When does a covering index still visit the heap?**
 
 **A:** When the referenced heap page is not marked all-visible. PostgreSQL needs the heap to check visibility even if the index supplies all requested values.
+
+**Q: Is a PostgreSQL primary-key index clustered?**
+
+**A:** It is a separate unique B-tree whose leaves point to heap tuples. `CLUSTER` can reorder the heap once using that index. Later writes do not maintain that order.
+
+**Q: Does an `id` column get indexed automatically?**
+
+**A:** A `PRIMARY KEY` or `UNIQUE` declaration creates the backing index. An ordinary `id`, `serial`, or identity declaration by itself creates no index.
