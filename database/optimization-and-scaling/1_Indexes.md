@@ -1,76 +1,110 @@
-# Database Indexes
+# PostgreSQL B-tree Indexes
 
 ## Overview
 
-An index is an auxiliary structure that helps locate rows, produce ordered results, or enforce uniqueness without examining every table row. It trades storage and write-maintenance work for faster access paths.
+A B-tree is PostgreSQL's default index. It stores keys in order, so it can find exact matches, scan ranges, and return rows in index order. A unique B-tree can also enforce uniqueness. Each index costs storage and must be maintained as the table changes.
 
-Indexing improves work on a database node; [replication](2_Replication.md), [sharding](3_Sharding.md), and [partitioning](4_Partitioning.md) address different bottlenecks. PostgreSQL-specific details below follow version 18.
+Other access methods include [Hash](https://www.postgresql.org/docs/18/indexes-types.html#INDEXES-TYPES-HASH) for equality, [GIN](https://www.postgresql.org/docs/18/indexes-types.html#INDEXES-TYPES-GIN) for supported array, JSONB, and full-text predicates, [GiST](https://www.postgresql.org/docs/18/indexes-types.html#INDEXES-TYPES-GIST) for specialized searches, and [BRIN](https://www.postgresql.org/docs/18/indexes-types.html#INDEXES-TYPES-BRIN) for block summaries.
 
-## How an Index Is Physically Stored
+## How the Tree Is Stored
 
-PostgreSQL stores tables and indexes in separate on-disk relations made of fixed-size pages, normally **8 KiB**. Pages are cached in memory, but the index is a persistent structure, not just an in-memory lookup map. See [page layout](https://www.postgresql.org/docs/18/storage-page-layout.html).
+A PostgreSQL B-tree is a **balanced, multiway tree of disk pages**, with data entries at the leaves, as in a B+ tree. The index has its own storage, separate from the table's **heap**. Pages are usually 8 KiB and are cached as needed. Even a primary-key B-tree stores its keys separately from the heap. The heap's physical row order does not follow the index automatically.
 
-For the default **B-tree**, the structure is approximately:
+| Page or entry | What it stores |
+| --- | --- |
+| Metapage | Metadata including the root block number and tree level. |
+| Root and other internal pages | Pivot tuples with downlinks to child pages. Separator keys guide traversal. One page holds many entries and can route to many children. A small tree can have a root that is also a leaf. |
+| Leaf data entry | Indexed key values, optional `INCLUDE` payload, and a heap tuple identifier (TID). Eligible duplicates can share one key and a sorted posting list of TIDs. |
+| Page navigation | Sibling links at each level. A non-rightmost page has a high key describing its upper boundary. It is routing metadata, even on a leaf. |
+| Heap page | Actual row versions, including unindexed fields and MVCC metadata. |
+
+A **heap TID** is `(heap block number, item offset)`. The offset is a slot in the heap page's item directory, which locates the tuple bytes. It is neither a byte offset nor the SQL primary key. `ctid` exposes a row version's location and can change after an update or rewrite. A HOT update can keep the original index TID as the entry point to a same-page version chain. [B-tree implementation](https://www.postgresql.org/docs/18/btree.html#BTREE-IMPLEMENTATION) · [Page layout](https://www.postgresql.org/docs/18/storage-page-layout.html) · [HOT updates](https://www.postgresql.org/docs/18/storage-hot.html)
+
+### What a leaf page contains
+
+- The **page header** tracks free space and page metadata. A directory of **item pointers** identifies the location and size of each index tuple on the page. Key order is the order of the item slots. The tuple bytes can sit at different offsets in the page.
+- Each ordinary **index tuple** contains a six-byte heap TID, tuple header information, and the stored key values. Null information, alignment, and variable-width keys affect its size. A posting-list tuple uses a different layout to hold multiple TIDs for one key.
+- The page's **special area** holds B-tree metadata such as sibling block numbers and level. Each sibling link names a block in the index relation. Each data entry's heap TID names a block in the heap relation. The same numeric block number in both relations can refer to unrelated pages. [Page layout](https://www.postgresql.org/docs/18/storage-page-layout.html) · [B-tree page inspection](https://www.postgresql.org/docs/18/pageinspect.html#PAGEINSPECT-BTREE-FUNCS)
+
+### Diagram: key lookup from index to heap
+
+This simplified tree shows two leaf pages. Real trees can have additional internal levels and many more entries per page.
 
 ```mermaid
-flowchart TD
-    root["Root page: separator keys and child pointers"]
-    internal["Internal pages: separator keys and child pointers"]
-    leaves["Leaf pages: sorted keys and heap TIDs"]
-    heap["Table heap: physical row versions"]
-    root --> internal --> leaves
-    leaves -->|"follow tuple identifiers"| heap
+flowchart TB
+    subgraph idx["Index pages"]
+        meta["Block 0 · metapage<br/>root block = 1"]
+        root["Block 1 · root<br/>pivot keys and child block numbers"]
+        left["Block 4 · leaf<br/>10 → (42, 3)<br/>20 → (9, 7)"]
+        right["Block 8 · leaf<br/>30 → (42, 6)<br/>40 → (16, 2)"]
+        meta -.-> root
+        root -->|left key range| left
+        root -->|right key range| right
+        left <-->|sibling links| right
+    end
+    subgraph heap["Table heap pages"]
+        p42["Block 42<br/>slot 3: row version for key 10<br/>slot 6: row version for key 30"]
+        p9["Block 9<br/>slot 7: row version for key 20"]
+        p16["Block 16<br/>slot 2: row version for key 40"]
+    end
+    left -->|TID for 10| p42
+    left -->|TID for 20| p9
+    right -->|TID for 30| p42
+    right -->|TID for 40| p16
 ```
 
-The tree is balanced and has high fan-out, so locating a key normally requires only a few page visits. Range queries find a starting position and then walk ordered leaf pages. Duplicate keys may share a posting list of tuple identifiers, rather than storing a complete repeated key for every row. See [PostgreSQL B-tree internals](https://www.postgresql.org/docs/18/btree.html).
+### How a scan finds and returns rows
 
-In an ordinary index scan, PostgreSQL follows a heap tuple identifier, or TID, to a row version and checks visibility under MVCC. An index does not normally contain the complete row. Even the primary-key index is separate from the heap; it does not keep PostgreSQL table rows permanently sorted by primary key. Other databases can use a different clustered-storage design.
+1. **Seek.** Compare the search key with pivots and follow child block numbers to the starting leaf. All leaves are at the same depth. High fan-out keeps the number of levels small.
+2. **Read the matching leaf interval.** For equality, read all entries sharing the key. For a range, seek to the lower bound and follow leaf siblings until the upper bound is reached. A backward scan walks the other way.
+3. **Resolve candidates.** Follow the TIDs to heap pages, check MVCC visibility, fetch the required columns, and apply any remaining filters. Nearby index entries can reference scattered heap pages, so the cost includes both the tree walk and heap access.
 
-An **index-only scan** can return data from the index, but PostgreSQL must still establish visibility. If a heap page is not marked all-visible in the visibility map, heap visits may remain necessary. See [index-only scans](https://www.postgresql.org/docs/18/indexes-index-only-scans.html).
+For example, `WHERE key BETWEEN 20 AND 35` starts at `20` in leaf 4, continues to `30` in leaf 8, and stops before `40`. The two hits point to different heap blocks. Keys with identical values are physically ordered by heap TID as a tie-breaker in modern PostgreSQL B-trees. Eligible duplicate keys can be compacted in posting lists, which save space while retaining all the row references. Deduplication is unavailable for indexes with `INCLUDE`. [B-tree implementation](https://www.postgresql.org/docs/18/btree.html#BTREE-IMPLEMENTATION) · [PostgreSQL nbtree design](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/access/nbtree/README)
 
-## Main Index Types
+### Index Scan, Index Only Scan, and Bitmap Heap Scan
 
-| Type | Structure / strength | Typical predicates |
+| Plan | How it reads | Useful when |
 | --- | --- | --- |
-| B-tree | Ordered balanced tree | Equality, ranges, compatible ordering, min/max access |
-| Hash | Hash-based equality lookup | Equality only; no range/order benefit |
-| GIN | Inverted entries mapping elements/terms to matching rows | Array membership, supported JSONB containment and text-search operations |
-| GiST / SP-GiST | Extensible search structures | Supported geometric, range, nearest-neighbor, and other specialized operators |
-| BRIN | Summaries of ranges of heap pages | Very large tables where indexed values correlate with physical row placement |
+| `Index Scan` | Walk the B-tree and visit heap rows as needed, preserving the scan's index order. | Few rows match, or matching `ORDER BY … LIMIT` allows early stop. |
+| `Index Only Scan` | Return query data available in the index. Check the visibility map and visit the heap for tuples on pages whose all-visible bit is clear. | The index covers the query and many heap pages are all-visible. Check `Heap Fetches` in the actual plan. |
+| `Bitmap Index Scan` → `Bitmap Heap Scan` | Collect matching locations, then visit heap pages in physical order. Bitmap scans can combine indexes. | Many scattered matches make page-oriented access cheaper. Index ordering is lost, so a separate sort may be needed. |
+| `Seq Scan` | Read the table directly. | The table is small or the query needs enough of it that index traversal plus heap access costs more. |
 
-An index must support the query's operators and operator class. For example, an ordinary B-tree does not directly solve arbitrary `LIKE '%fragment%'` searches. See [index types](https://www.postgresql.org/docs/18/indexes-types.html).
+An index-only plan can still perform heap reads for visibility. Recent table changes can clear all-visible bits, which is why a covering index tends to save more heap work on relatively stable data. [Index-only scans](https://www.postgresql.org/docs/18/indexes-index-only-scans.html) · [Bitmap scans](https://www.postgresql.org/docs/18/indexes-bitmap-scans.html)
 
-## Which Columns Are Worth Indexing?
+## Choosing a Single-Column Index
 
-Start with important query patterns, not a list of columns to index automatically. Good candidates include frequently searched identifiers, join keys, selective filters, and columns supporting common range/order/limit queries.
+B-trees support equality and ordered comparisons, such as `=`, `<`, `>=`, `BETWEEN`, `IN` and `IS NULL`. They can also support some prefix searches such as `LIKE 'foo%'` with the appropriate collation or operator class. A leading wildcard gives the tree no ordered prefix to seek to. A query on `lower(email)` can use a B-tree on that expression. [B-tree operators](https://www.postgresql.org/docs/18/indexes-types.html#INDEXES-TYPES-BTREE) · [Expression indexes](https://www.postgresql.org/docs/18/indexes-expressional.html)
 
-**Cardinality** is the number of distinct values. For access-path reasoning, the important question is **what fraction of rows a particular predicate matches**. Here, a highly selective predicate means one matching relatively few rows. High cardinality often helps equality lookups, but skew and query shape matter more than the data type alone.
-
-| Field / workload | Assessment |
+| Workload | What to check |
 | --- | --- |
-| Unique email queried by equality | Usually a strong candidate; a unique index can also enforce the rule |
-| Customer ID used for joins and scoped lookups | Often useful; value frequencies may be uneven |
-| Timestamp queried over a narrow range | Often useful; consider B-tree or BRIN depending on correlation and scale |
-| Boolean split approximately 50/50, retrieving full rows | Standalone index often saves too little heap work |
-| Boolean where only 0.1% of rows need processing | A selective full or partial index can be valuable |
-| Enum/status with few values | Evaluate each value's frequency and the requested ordering/limit |
-| Rarely queried, frequently changed field | Maintenance cost may outweigh query benefit |
-| Small table or query returning most rows | Sequential scanning may be cheaper |
+| Equality lookup on a unique email or identifier | Usually few rows match. A unique index can enforce the rule too. |
+| Join or lookup by a foreign key | Check inner-side lookups and parent deletes or updates. PostgreSQL does not automatically index referencing foreign-key columns. |
+| Timestamp range | A narrow range can find few rows. A broad range can make a sequential scan cheaper. |
+| Boolean near 50/50, returning full rows | A standalone index usually finds too many scattered rows to save much. Ordering, an index-only scan, or a small limit can change the cost. |
+| Boolean with a rarely queried value that matches few rows | If that query matters, test a full index or a partial index for the rare side. |
+| Enum or status | Inspect the frequency of each value, including any skew within a tenant. The number of possible values alone gives little guidance. |
+| Rarely used, frequently updated column | Read savings may not justify maintenance and lost opportunities for HOT updates. |
 
-There is no universal percentage cutoff. Table width, cache state, storage, correlation, covering ability, and result size affect the plan. Statistics record distinct counts, common-value frequencies, and distributions; keep them current with `ANALYZE`. See [planner statistics](https://www.postgresql.org/docs/18/planner-stats.html).
+**Cardinality** counts different values. **Predicate selectivity** is the matching fraction. A boolean `is_failed` can have just two values, yet `WHERE is_failed` can match only 0.1% of rows. The opposite predicate matches nearly the whole table. The planner uses estimated row counts, locality, row width, and cost settings to compare scans. There is no universal percentage cutoff. [Planner statistics](https://www.postgresql.org/docs/18/planner-stats.html) · [Foreign keys](https://www.postgresql.org/docs/18/ddl-constraints.html#DDL-CONSTRAINTS-FK)
 
-### Boolean and Enum Example
+### Rare status with ordered retrieval
 
-Assume a large queue is mostly completed, while a small fraction of rows are pending:
+Set up a `tasks` table in a scratch database to run the examples in order. About one percent of rows are pending, so the partial B-tree can keep a small subset ordered by creation time.
 
 ```sql
 CREATE TABLE tasks (
     id bigint PRIMARY KEY,
-    tenant_id bigint NOT NULL,
-    status text NOT NULL CHECK (status IN ('PENDING', 'RUNNING', 'DONE')),
-    archived boolean NOT NULL DEFAULT false,
+    tenant_id int NOT NULL,
+    status text NOT NULL,
     created_at timestamptz NOT NULL
 );
+
+INSERT INTO tasks (id, tenant_id, status, created_at)
+SELECT n, 1 + n % 50,
+       CASE WHEN (n / 50) % 100 = 0 THEN 'PENDING' ELSE 'DONE' END,
+       TIMESTAMPTZ '2026-10-01 00:00:00+00' + n * INTERVAL '1 minute'
+FROM generate_series(1, 100000) AS g(n);
 
 CREATE INDEX tasks_pending_created_idx
 ON tasks (created_at, id)
@@ -83,130 +117,143 @@ ORDER BY created_at, id
 LIMIT 100;
 ```
 
-`status` has low cardinality, but the index is useful because it contains only the important subset and orders it for the query. The same pattern can use a predicate such as `WHERE archived = false` if that subset and workload justify it.
+The query can use the index predicate to restrict the data, and use the keys for ordering. Apply the same design to a boolean when one useful value represents a small subset. The planner must prove that the query implies the partial predicate. A generic plan for `WHERE status = $1` cannot assume that `$1` is `'PENDING'`. [Partial indexes](https://www.postgresql.org/docs/18/indexes-partial.html)
 
-If most rows match the predicate, the partial index is not small just because it is partial. The planner must also be able to establish that the query implies the index predicate; generic parameterized plans cannot always prove this. See [partial indexes](https://www.postgresql.org/docs/18/indexes-partial.html).
+## Composite B-trees
 
-## Composite Indexes and Column Order
+A composite B-tree uses the same page structure as a single-column one. Each leaf data tuple contains **all key columns together**, plus a heap TID or an eligible posting list for duplicates of the **whole key**. It does not create a separate tree for each column or tenant. Internal pivots can omit trailing key fields when a shorter prefix separates the pages. `INCLUDE` columns are leaf payload and are omitted from internal pivots. [Multicolumn indexes](https://www.postgresql.org/docs/18/indexes-multicolumn.html) · [Suffix truncation and covering indexes](https://www.postgresql.org/docs/18/indexes-index-only-scans.html)
 
-A B-tree on `(tenant_id, status, created_at)` is ordered **lexicographically**: first by tenant, within each tenant by status, and within that pair by time. It is not three independent indexes.
+### Diagram: physical ordering of a composite key
 
-```sql
-CREATE INDEX tasks_tenant_status_created_idx
-ON tasks (tenant_id, status, created_at);
+For `(tenant_id, priority, created_at)` in ascending order, compare the tenant first, then priority within a tenant, then time within a tenant and priority. The following leaves happen to split between tenants. Real page boundaries depend on size and insert history and can split a single prefix group.
+
+```mermaid
+flowchart TB
+    parent["Internal page<br/>pivot separating tenant 7 from tenant 9"]
+    a["Leaf A · keys and heap TIDs<br/>(7, 1, 09:00) → (42, 3)<br/>(7, 1, 11:00) → (9, 7)<br/>(7, 2, 08:00) → (42, 6)"]
+    b["Leaf B · keys and heap TIDs<br/>(9, 1, 08:00) → (16, 2)<br/>(9, 1, 10:30) → (3, 4)<br/>(9, 2, 09:00) → (25, 5)"]
+    sought["tenant_id = 7 AND priority = 1<br/>Seek to the first (7, 1, time) and stop at (7, 2, 08:00)"]
+    parent --> a
+    parent --> b
+    a <-->|leaf scan order| b
+    sought -.-> a
 ```
 
-| Query condition | How this index helps |
+`(7, 2, 08:00)` follows `(7, 1, 11:00)` because priority is compared before time. A search on `priority = 1` alone needs matches from both tenant groups. The two matches for a prefix share an ordered interval even if they sit on different physical pages.
+
+### Leftmost prefix, ranges, and gaps
+
+For `INDEX (a, b, c)`, leading equality predicates and a range on the first key without equality delimit the conventional scan interval. Later predicates may be checked within the index and save heap visits while still requiring a broad leaf scan.
+
+| Query predicate | Expected navigation |
 | --- | --- |
-| `tenant_id = 42` | Leading prefix gives a contiguous tenant range |
-| `tenant_id = 42 AND status = 'PENDING'` | Longer equality prefix narrows the range |
-| Those equalities plus a `created_at` range | Natural equality-prefix plus range access |
-| `tenant_id = 42` plus a time range, without status | Tenant narrows access; time may require searching across status groups |
-| `status = 'PENDING'`, without tenant | No conventional leading prefix; may require broad scanning or skip scan |
-| Only a time range | May inspect much more index data than a dedicated time index |
+| `a = 7` | Seek to the start of the `a = 7` interval. |
+| `a = 7 AND b = 1` | Seek directly into the narrower `(7, 1)` interval. |
+| `a = 7 AND b = 1 AND c >= t` | Use both equalities and the time lower bound. |
+| `a = 7 AND b >= 2 AND c >= t` | The leading equality and `b` range bound the conventional scan. `c` can reject entries within that range. |
+| `a = 7 AND c >= t` | The `a` prefix helps. Matching `c` ranges occur separately within each `b` group. |
+| `b = 1` | A conventional scan lacks a selective leading bound. A full index scan, skip scan, or a different plan may win. |
 
-Leading equalities and the first range condition are the main starting rule for B-tree navigation. Conditions farther right can still be checked in the index, reducing heap visits even when they do not narrow one contiguous scan range.
+**Skip scan in PostgreSQL 18.** PostgreSQL can run repeated B-tree searches by supplying missing leading equalities internally, for example searching `(a = 1, b = 20)` and `(a = 2, b = 20)` for `WHERE b = 20`. This can be effective with few distinct leading values and selective later conditions. With many leading groups, repeated seeks can cost more than a scan or a separate `(b)` index. Skip scan can also skip within a bounded interval when later predicates make that profitable. [PostgreSQL 18 multicolumn indexes](https://www.postgresql.org/docs/18/indexes-multicolumn.html)
 
-**PostgreSQL 18 supports B-tree skip scan:** when omitted leading columns have sufficiently few distinct values, the planner can perform repeated searches for their groups using later-column conditions. This is cost-based, not a promise that a missing prefix is cheap. It is incorrect to say a composite index can *never* be used without its first column. See [multicolumn indexes](https://www.postgresql.org/docs/18/indexes-multicolumn.html).
+### How to choose columns and direction
 
-Column order should fit the workload's equality filters, range filters, and ordering. “Always put the most selective column first” is not a complete rule: when two leading columns both have equality conditions, either order can find that pair, while the order changes which prefix-only queries benefit.
+| Dominant query pattern | Candidate | Why |
+| --- | --- | --- |
+| Tenant and status equality, time range, newest first | `(tenant_id, status, created_at DESC, id DESC)` | Seek by both equalities, then scan in time order. `id` makes timestamp ties deterministic. |
+| Tenant timeline across all statuses | `(tenant_id, created_at DESC, id DESC)` | Fix tenant, then scan one time-ordered stream. Putting `status` between tenant and time would group rows by status first. |
+| Pending jobs across tenants, oldest first | `(created_at, id) WHERE status = 'PENDING'` | Keep a small ordered subset without a leading tenant. |
+| Global time range, many tenants | `(created_at)` | Time is the leading bound for this query. |
+| Both `a` and `b` queried independently, plus occasional combined filters | Consider separate indexes on `a` and `b` | Each single-column lookup has a leading key. PostgreSQL can combine them with a bitmap when useful. |
 
-### Sorting and Separate Indexes
-
-With tenant and status fixed, the composite index can provide `created_at` order. With only tenant fixed, its order is primarily status then time, so it does not directly provide a global time ordering across that tenant's statuses. A separate `(tenant_id, created_at)` index may fit that query better.
-
-Indexes on `a` and `b` can sometimes be combined through bitmap scans for `AND`/`OR` predicates. This differs from an ordered `(a, b)` index: bitmap heap access loses index ordering and can require a sort. See [combining indexes](https://www.postgresql.org/docs/18/indexes-bitmap-scans.html) and [ORDER BY](https://www.postgresql.org/docs/18/indexes-ordering.html).
-
-## Covering and Expression Indexes
-
-`INCLUDE` stores extra payload without making those columns search-order keys:
+- Choose equality keys that common queries supply together. Put the equality key used alone first when it should also support that workload. With equality on both keys, either order can seek to the pair. The textual order of `WHERE` conditions is irrelevant.
+- Put the range or requested ordering where the fixed prefix allows it to narrow the scan. A selective predicate on a later key can be useful even when it cannot reduce the scanned interval.
+- Match mixed sort directions and null ordering. A backward scan reverses every key's direction and null order. An ascending `(a, b)` index can satisfy `ORDER BY a DESC, b DESC` with compatible null ordering. A sort such as `ORDER BY a ASC, b DESC` across varying `a` values typically needs a mixed-direction index for a fully ordered scan.
+- Keep the key narrow. Add stable output-only columns with `INCLUDE` when covering the query is worth the extra leaf space. A narrower prefix index can still be cheaper for some workloads, so measure before dropping it. [Index ordering](https://www.postgresql.org/docs/18/indexes-ordering.html) · [Combining indexes](https://www.postgresql.org/docs/18/indexes-bitmap-scans.html)
 
 ```sql
-CREATE INDEX tasks_tenant_created_cover_idx
-ON tasks (tenant_id, created_at)
-INCLUDE (id, status);
+CREATE INDEX tasks_tenant_status_latest_idx
+ON tasks (tenant_id, status, created_at DESC, id DESC);
 
-SELECT id, status
+SELECT id, created_at
 FROM tasks
 WHERE tenant_id = 42
-ORDER BY created_at
+  AND status = 'PENDING'
+  AND created_at >= TIMESTAMPTZ '2026-10-01 00:00:00+00'
+ORDER BY created_at DESC, id DESC
 LIMIT 20;
 ```
 
-This can support an index-only scan. `INCLUDE (status)` does not give status the navigation role it would have as a key column, and included columns do not participate in a unique index's uniqueness rule. Large payloads increase index size and write cost.
+A unique composite index enforces uniqueness of the **combination**, for example `UNIQUE (tenant_id, external_id)` allows the same external ID in two tenants. `INCLUDE` columns do not participate in uniqueness. PostgreSQL normally treats nulls as distinct in unique indexes. Use `NULLS NOT DISTINCT` when nulls should count as equal. [Unique indexes](https://www.postgresql.org/docs/18/indexes-unique.html)
 
-For a query over an expression, index the matching expression when appropriate:
+## Write Costs and Page Maintenance
 
-```sql
-CREATE TABLE users (id bigint PRIMARY KEY, email text NOT NULL);
-CREATE UNIQUE INDEX users_lower_email_idx ON users (lower(email));
-SELECT id FROM users WHERE lower(email) = 'alice@example.com';
-```
+- Inserts add leaf entries. If there is not enough space after eligible cleanup or deduplication, PostgreSQL splits the page, updates sibling links, and adds a downlink to the parent. A split can cascade up to the root and add one tree level.
+- An update creates a new heap version. A HOT update can avoid new B-tree entries when indexed columns are unchanged and the new version fits on the same heap page. A non-HOT update can add entries even to indexes whose key value stayed the same.
+- Obsolete index entries can coexist with newer versions until safe cleanup. Vacuum removes entries for versions no transaction needs. B-tree cleanup can also avoid some imminent splits. Wider keys, wide `INCLUDE` payload, and unnecessary indexes increase storage, cache pressure, and write work. [B-tree maintenance](https://www.postgresql.org/docs/18/btree.html#BTREE-IMPLEMENTATION) · [HOT updates](https://www.postgresql.org/docs/18/storage-hot.html)
 
-An index on raw `email` is not the same as an index on `lower(email)`. Similarly, prefer a directly usable time range over wrapping every timestamp in an unmatched function. See [expression indexes](https://www.postgresql.org/docs/18/indexes-expressional.html).
-
-## Costs and Validation
-
-- Inserts and relevant updates maintain indexes, generating additional CPU, I/O, WAL, and cache pressure; deletions leave cleanup work for vacuum.
-- Wider and redundant indexes consume memory and storage. Changes to indexed columns can also reduce opportunities for PostgreSQL HOT updates.
-- Unique indexes enforce constraints as well as provide access paths. PostgreSQL automatically indexes primary/unique constraints, but does not automatically index every referencing foreign-key column.
-- An index cannot remove the cost of returning or aggregating a very large result set.
-
-See [constraint-related indexes](https://www.postgresql.org/docs/18/ddl-constraints.html#DDL-CONSTRAINTS-FK).
-
-Use representative data and inspect the real plan:
+## Verify the Plan and Inspect Real Pages
 
 ```sql
 ANALYZE tasks;
+
 EXPLAIN (ANALYZE, BUFFERS)
-SELECT id FROM tasks
+SELECT id, created_at
+FROM tasks
 WHERE tenant_id = 42 AND status = 'PENDING'
-ORDER BY created_at
-LIMIT 100;
+ORDER BY created_at DESC, id DESC
+LIMIT 20;
 ```
 
-Compare estimates with actual rows, scan/filter work, heap fetches, buffer access, and latency. `EXPLAIN ANALYZE` actually executes the statement, including writes for DML. A sequential scan can be the correct plan. See [EXPLAIN](https://www.postgresql.org/docs/18/using-explain.html).
+Check which clauses appear in `Index Cond` versus `Filter`, whether there is a sort, and how many rows and buffers the plan touches. An `Index Cond` on a trailing key can save heap visits without restricting the scan to a narrow interval. Check `Heap Fetches` for index-only plans. `EXPLAIN ANALYZE` executes the statement, including writes for DML. [Using EXPLAIN](https://www.postgresql.org/docs/18/using-explain.html)
 
-For live PostgreSQL tables, `CREATE INDEX CONCURRENTLY` permits ongoing writes but takes additional work and can wait on transactions. It cannot run inside a transaction block; failed builds can leave invalid indexes requiring attention. It is not a zero-impact operation. See [CREATE INDEX](https://www.postgresql.org/docs/18/sql-createindex.html).
+On a test database with the `pageinspect` extension installed and appropriate privileges, read the index metapage, then list its leaf pages and inspect one. Page numbers depend on the actual index. Populate the table before inspection.
+
+```sql
+SELECT root, level FROM bt_metap('tasks_tenant_status_latest_idx');
+
+SELECT blkno, live_items, btpo_prev, btpo_next
+FROM bt_multi_page_stats('tasks_tenant_status_latest_idx', 1, -1)
+WHERE type = 'l' OR (type = 'r' AND btpo_level = 0);
+
+-- Use a leaf block number returned above in place of 1 when needed.
+SELECT itemoffset, itemlen, data, htid, tids
+FROM bt_page_items('tasks_tenant_status_latest_idx', 1);
+```
+
+`data` shows encoded entry bytes. For an ordinary leaf data item, `htid` identifies the heap tuple. For a posting list, `tids` exposes the array of heap TIDs. A page's high key can also appear among the inspected items. [pageinspect B-tree functions](https://www.postgresql.org/docs/18/pageinspect.html#PAGEINSPECT-BTREE-FUNCS)
 
 ## Best Practices
 
-- Index expensive, important query patterns and verify their plans before and after changes.
-- Measure value distribution and predicate selectivity, including uncommon boolean/enum values.
-- Design composite ordering from actual filters, ranges, and sort/limit requirements.
-- Prefer a focused partial or covering index when its benefit justifies maintenance cost.
-- Review overlapping indexes and usage statistics, accounting for rare but essential workloads and constraint enforcement.
+- Design for actual filter, join, and sort patterns. Test representative values and row distributions before and after changing indexes.
+- Prefer a small number of narrow indexes that serve important workloads. Compare the benefit of covering or partial indexes with write cost.
+- For a live PostgreSQL table, `CREATE INDEX CONCURRENTLY` permits writes during the build but can take longer and wait for transactions. Run it outside a transaction block. A failed build can leave an invalid index. [CREATE INDEX](https://www.postgresql.org/docs/18/sql-createindex.html)
 
 ## Common Pitfalls
 
-- **Indexing every column.** Writes and cache usage can deteriorate without useful query gains.
-- **Declaring boolean/enum indexes always useless.** Rare values, ordering, and partial/covering designs can make them useful.
-- **Treating a composite index as independent indexes.** Its ordered prefixes have different access characteristics.
-- **Assuming a matching index must be used.** Planner estimates may correctly favor another path.
-- **Expecting covering means zero heap reads.** MVCC visibility can still require heap access.
+- Assuming a primary-key index dictates the heap's physical order.
+- Assuming `(a, b)` makes `b` globally ordered, or putting a status column before time in a query that needs chronological output across statuses.
+- Skipping boolean or enum columns based only on cardinality, or creating an index for every field without checking the workload.
+- Expecting a covering index to eliminate heap reads on pages whose all-visible bits are clear.
 
 ## Interview Questions
 
-**Q: What is physically stored in a PostgreSQL B-tree index?**
+**Q: What exactly does a PostgreSQL B-tree leaf store?**
 
-A: Ordered index entries and heap tuple identifiers on leaf pages, with separator keys and downlinks on internal pages. It is separate from table storage.
+**A:** Each data entry stores the indexed key, optional included payload, and a heap TID. Eligible repeated keys can share an entry with a list of TIDs. The heap stores the full row versions.
 
-**Q: Should a boolean or small enum be indexed?**
+**Q: How does an index find a heap row?**
 
-A: Sometimes. Evaluate the matching fraction and query shape; a rare value or a small ordered partial index can be useful even with very low cardinality.
+**A:** Pivot keys guide the search to a leaf. Its TID identifies a heap block and item slot. The executor checks whether the row version is visible to the query.
 
-**Q: Can an index on (a, b) help WHERE b = ...?**
+**Q: Can `(a, b, c)` efficiently handle `WHERE a = ... AND c >= ...`?**
 
-A: Potentially, but it lacks a normal leading-prefix restriction. PostgreSQL 18 may use skip scan when leading-value groups are few; otherwise a dedicated index may be much cheaper.
+**A:** The `a` prefix limits the interval. The matching `c` ranges are grouped by `b`, so a conventional scan may read more entries than an index on `(a, c)`. PostgreSQL 18 can consider skip scan when repeated seeks are cheaper.
 
-**Q: Does (a, b) replace separate indexes on both columns?**
+**Q: Should the highest-cardinality key always come first?**
 
-A: Not generally. It often helps a-only queries, but b-only queries and different ordering requirements may need other access paths.
+**A:** No. Choose the key order from common equality prefixes, range conditions, and required ordering. A low-cardinality status can be useful in a composite or partial index.
 
-**Q: Why might an index scan lose to a sequential scan?**
+**Q: When does a covering index still visit the heap?**
 
-A: Fetching a large fraction of scattered heap rows can cost more than reading table pages sequentially.
-
-**Q: How do key and INCLUDE columns differ?**
-
-A: Keys determine navigation and order; INCLUDE columns provide payload for covering queries and do not extend the key's uniqueness rule.
+**A:** When the referenced heap page is not marked all-visible. PostgreSQL needs the heap to check visibility even if the index supplies all requested values.

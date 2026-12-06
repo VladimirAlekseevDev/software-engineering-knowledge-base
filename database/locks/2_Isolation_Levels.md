@@ -47,17 +47,6 @@ Set the level using `BEGIN ISOLATION LEVEL ...` or `SET TRANSACTION ISOLATION LE
 - **INSERT ... ON CONFLICT DO UPDATE.** An unconditional upsert inserts or updates each proposed row absent other errors. A conflicting row can be updated even if it was invisible to the statement snapshot. A `DO UPDATE ... WHERE` clause can suppress the update.
 - **INSERT ... ON CONFLICT DO NOTHING.** A concurrent conflict can suppress insertion even when the conflicting row is invisible to the statement snapshot.
 
-### MERGE under concurrent changes
-
-`MERGE` with insert and update actions offers no guarantee that one of those outcomes will occur.
-
-| Concurrent target change | What PostgreSQL does |
-| --- | --- |
-| Target updated and still joins to the source tuple | Uses the new target version and rechecks action conditions from the first applicable action, even if a later action originally matched. |
-| Target updated and no longer joins | Checks `NOT MATCHED BY SOURCE` and `NOT MATCHED [BY TARGET]` actions and runs the first applicable one. |
-| Target deleted | Checks `NOT MATCHED [BY TARGET]` actions and runs the first applicable one. |
-| Concurrent insert conflicts with a unique key that MERGE tries to insert | Raises a unique violation. The insert conflict does not restart evaluation of `MATCHED` actions. |
-
 ### Row-recheck example
 
 Two rows start with `hits = 9` and `hits = 10`. Session A increments both and holds the transaction open. Session B starts its delete before A commits.
