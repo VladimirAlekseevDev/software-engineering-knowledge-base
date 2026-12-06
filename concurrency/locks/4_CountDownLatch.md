@@ -2,46 +2,31 @@
 
 ## Overview
 
-`java.util.concurrent.CountDownLatch` lets threads wait for a fixed number of signals. Each `countDown()` reduces the count; reaching zero opens the gate for every waiter. The gate stays open permanently.
+`CountDownLatch(n)` starts with `n` signals remaining. Each `countDown()` lowers the count without waiting. At zero, all waiters can proceed and the latch stays open. Use a fresh latch for each batch.
 
-It coordinates progress, rather than exclusive ownership of a resource: **CountDownLatch does not implement Lock**. See the [Lock overview](1_Overview.md) for that distinction.
-
-## When to Use It
-
-- Wait for independent initialization steps before serving requests.
-- Gather results from a fixed batch of tasks.
-- Release workers from a common start gate initialized to `1`.
-
-The count represents signals, not distinct threads. One thread can provide multiple signals; signalling threads need not wait themselves. A start gate releases workers to proceed, but does not guarantee simultaneous execution.
+Use count `1` as a start gate or count `N` to wait for `N` completion signals. The count tracks calls, so a single thread can signal several times. A zero initial count opens the latch immediately. A negative count is invalid. [Java API](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CountDownLatch.html)
 
 ## Core API
 
-| Operation | Behavior |
+| Method | Behavior |
 | --- | --- |
-| `new CountDownLatch(n)` | Set the initial count; zero starts open, negative values throw `IllegalArgumentException` |
-| `countDown()` | Decrease by one; does not wait for other signals; no effect after zero |
-| `await()` | Wait for zero; interruption throws `InterruptedException` and clears interrupt status |
-| `await(timeout, unit)` | Return `true` after opening or `false` on timeout; also interruptible |
-| `getCount()` | Inspect the current count; use `await()` for coordination |
+| `countDown()` | Decrement the count if positive. |
+| `await()` | Wait interruptibly until zero. |
+| `await(timeout, unit)` | Return `true` at zero or `false` on timeout. Supports interruption. |
+| `getCount()` | Read the current count for diagnostics. |
 
-Unlike `Condition.await()`, latch waiting needs no surrounding predicate loop. It does not release locks the waiting thread already holds. See the [CountDownLatch API](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CountDownLatch.html).
-
-## Example: Collect Independent Results
-
-Each worker owns a different array element. The coordinator reads only after the latch opens:
+## Example
 
 ```java
-import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 final class LatchExample {
     static int[] collect() throws InterruptedException {
-        int[] results = new int[3];
+        int[] results = new int[2];
         CountDownLatch done = new CountDownLatch(results.length);
-
         for (int i = 0; i < results.length; i++) {
-            final int slot = i;
+            int slot = i;
             new Thread(() -> {
                 try {
                     results[slot] = (slot + 1) * (slot + 1);
@@ -50,77 +35,31 @@ final class LatchExample {
                 }
             }).start();
         }
-
         if (!done.await(5, TimeUnit.SECONDS)) {
-            throw new IllegalStateException("Workers did not finish in time");
+            throw new IllegalStateException("Workers timed out");
         }
-        return results;
-    }
-
-    public static void main(String[] args) throws InterruptedException {
-        System.out.println(Arrays.toString(collect())); // [1, 4, 9]
+        return results; // [1, 4]
     }
 }
 ```
 
-The `finally` block records task termination even if work throws. For fallible work, also record failures or use `Future` results: opening the latch alone does not mean the tasks succeeded. Signalling completion does not guarantee a worker thread has terminated; it may still execute code after `countDown()`.
+## Memory Visibility
 
-## Java Memory Model Guarantees
-
-Actions before the count-reducing `countDown()` calls **happen-before** actions after another thread successfully passes the corresponding `await()`. This publishes completed worker writes to the coordinator. See [synchronizer memory consistency](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html#memory-consistency-properties-heading).
-
-```text
-Workers:     write results -> countDown() ... count reaches zero
-                                                |
-                                           happens-before
-                                                v
-Coordinator:                              await() -> read results
-```
-
-In the example, ordinary array elements are sufficient because workers write separate slots and the coordinator waits for publication. Ordering forbids observations inconsistent with this handoff; it does not impose an execution order between workers.
-
-- A timed wait returning `false`, or an interrupted wait, does not provide the successful-wait publication guarantee. Do not then treat all results as complete.
-- Writes after signalling need separate synchronization. Further calls after the count is already zero do not establish a fresh publication protocol.
-- A latch does not make concurrent `ArrayList.add()` calls or increments of one shared variable safe. Worker-to-worker conflicts still require coordination.
-
-## Reuse and Alternatives
-
-There is no reset or increment operation. Use a new latch for a new batch. For repeated rendezvous, consider [CyclicBarrier](5_CyclicBarrier.md); for repeated phases with changing participation, consider `Phaser`. Use `Future` or `CompletableFuture` when the main requirement is obtaining task results and failures. See the [Java concurrency package overview](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html).
+Actions before each count-reducing `countDown()` **happen-before** actions after a successful `await()` on the same latch. Workers can publish writes to separate array slots, as above. Concurrent writes to the same mutable state still need coordination. A timeout, interruption, or extra countdown after zero gives no new publication guarantee. [Memory consistency contract](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CountDownLatch.html)
 
 ## Best Practices
 
-- Define exactly what each signal means: completion, readiness, or another event.
-- When counting task completion, signal once in `finally` for each task that actually runs, and handle work rejected or cancelled before execution separately.
-- Publish results before signalling; keep failure reporting separate from completion counting.
-- Check timed-wait results and choose a timeout or cancellation policy. Timing out does not cancel workers or reset the latch.
-- Propagate interruption when possible; otherwise restore interrupt status and follow the operation's cancellation policy.
+- Define one signal per expected event. For task completion, signal in `finally` and account separately for tasks rejected or cancelled before they start.
+- Report failures separately or use `Future` to capture results and exceptions. Use a timed wait when a signal might be missing and propagate interruption when possible.
 
 ## Common Pitfalls
 
-- **Missing or duplicate signals.** Too few can leave waiters blocked forever; too many can open the gate before all required work finishes. The latch does not track task identities.
-- **Blocking a limited executor on its own queued work.** If waiting tasks occupy every worker, tasks that must signal cannot run.
-- **Waiting while holding a lock needed by workers.** `await()` keeps that lock held, potentially preventing completion.
-- **Reading partial results after timeout.** The unsuccessful wait is not permission to access unprotected worker state.
-- **Reusing an open latch.** Future waiters pass without waiting for a new batch.
+- Missing signals stall waiters. Duplicate signals can open the latch early.
+- Waiting while holding a lock or occupying all pool workers can prevent signalling work from running. `await()` retains any locks held by the caller.
+- Timeout leaves the latch and workers running. Apply any cancellation policy separately.
 
 ## Interview Questions
 
-**Q: How does CountDownLatch differ from a Lock?**
+**Does opening the latch mean the tasks succeeded or their threads terminated?** It means the expected signals arrived. Tasks can signal after failure or keep running after signalling.
 
-A: A lock controls access to protected state. A latch waits for a count to reach zero and then allows all waiters through permanently.
-
-**Q: Must each worker call countDown exactly once?**
-
-A: That is a common application protocol, not a restriction enforced by the latch. It counts calls, not workers.
-
-**Q: Are worker writes visible after await?**
-
-A: Writes before the relevant countdown signals are published after successful waiting. Later writes and failed waits require separate consideration.
-
-**Q: Does zero mean every task succeeded?**
-
-A: No. It means the expected number of signals arrived; success must be recorded separately.
-
-**Q: Can it be reset?**
-
-A: No. Create another latch, or use a synchronizer designed for repeated phases.
+**When should I use a barrier instead?** Use a latch to wait for signals without making signallers wait. Use a barrier when a fixed group must wait for each other every phase. [CyclicBarrier](5_CyclicBarrier.md)
